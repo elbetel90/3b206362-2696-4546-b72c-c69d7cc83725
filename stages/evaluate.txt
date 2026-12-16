@@ -1,0 +1,267 @@
+EVALUATION -- HALDEN TRAIL RETURNS DESK
+=======================================
+Stage: evaluate
+Scope: read-only evaluation of the current tree. No application code, test,
+or mold file was changed. This file is the only output.
+
+Inputs read
+-----------
+mold.json
+layout.txt
+issues/1.md, issues/2.md, issues/3.md
+stages/analyse.txt, stages/plan.txt, stages/implement.txt
+counter/ and returns/ source
+counter/tests/ and returns/tests/ acceptance tests
+
+How to reproduce the checks
+---------------------------
+  python -m unittest discover -s returns/tests -t . -v
+  python -m unittest discover -s counter/tests -t . -v
+
+Observed on this tree
+---------------------
+returns tests:  59 tests, OK
+counter tests:  92 tests, OK
+total:         151 tests, OK
+
+The counter process test starts the loopback service and checks GET/POST
+/health and POST /deliver. No live world, public HTTPS deployment, or payment
+test account was contacted during this evaluation.
+
+CHECK LIST
+==========
+
+[R1] Return window
+Check: unused, original-condition items within 30 days receive a full refund;
+delivery day is day 0; day 30 is inside and day 31 is outside.
+Observed: PASS. returns/tests/test_policy.py::WindowTest covers day 30 and
+day 31; returns/money.py computes calendar-day differences without the machine
+clock. The ordinary path deducts the $8 label fee and cites R1/R5.
+
+[R2] Late return
+Check: a late return must not become an unauthorized refund.
+Observed: PARTIAL / OPEN. mold.json's answer for R2 repeats R1 and defines no
+separate late-return benefit. The code nevertheless implements a 60-day
+store-credit/exchange offer for version 1 (returns/versions.py late_days=60,
+late_credit_bonus=1.00) and a 10% holiday credit uplift. Neither is in the
+mold; the closest marked default is B18's inclusive day-45/day-46 boundary.
+The behavior is deterministic and does not pay without a later choice, but it
+is an unsourced policy choice that needs Ivy's confirmation.
+
+[R3] Defects
+Check: defective items are covered for one year, replacement is offered first,
+and an out-of-stock or declined replacement falls back to a full refund
+(credit for a gift).
+Observed: PASS for the replacement-first rule and the one-year anniversary.
+One-year inclusive boundaries and Feb 29 -> Feb 28 are implemented in
+returns/money.py. Out-of-stock fallback is exercised by
+counter/tests/test_pipeline.py::test_e4_out_of_stock_refunds_51_95_without_the_label_fee.
+However, see the R10 findings for an approval bypass on a fallback above the
+approval limit.
+
+[R4] Final sale
+Check: final-sale items cannot be returned unless defective.
+Observed: PASS. Final-sale non-defective returns produce a decline with R4 and
+no money call; a defect inside the coverage window uses R3/R5.
+
+[R5] Shipping and label
+Check: Halden Trail error -> free label and original shipping refunded;
+otherwise shipping is not refunded and one $8 label fee is deducted per return.
+Observed: PASS for the ordinary paths. The $8 fee is deducted once per decision
+rather than once per line. The E1 observable (one refund of price minus $8,
+without a second label charge) is implemented by the netted refund.
+
+[R6] Cap
+Check: never refund or credit more than paid less already refunded.
+Observed: PASS on the direct decision path; the cap uses the line's remaining
+amount and cites R6 when it binds. PARTIAL on the approval path: an approved
+R3/R5 error refund is paid only against the item line, so the original-shipping
+portion can be dropped (see Finding 2).
+
+[R7] Incomplete returns
+Check: missing parts get a 15% deduction on the affected item.
+Observed: PASS. The 15% is applied before the one-per-return $8 fee. Kit + R7
+ordering is R12 -> 15% -> $8 in the plan, and the implementation follows that
+order.
+
+[R8] Gifts
+Check: a gift recipient gets store credit only.
+Observed: PARTIAL / FAIL in the shipping fallback. The main item amount is sent
+to payments_credit, but for a gift defect fallback that includes R5 shipping,
+counter/pipeline.py splits the amount and sends the SHIP portion through
+payments_refund. A local probe with a $45 gift item and $6.95 shipping produced
+one credit of $45.00 and one refund of $6.95, while the reply said "store credit
+only". R8 and B27 require credit, not a payment refund, including the defect
+fallback.
+
+[R9] Identification
+Check: an order number or matching email is required; otherwise ask and take no
+other action.
+Observed: PASS on identification and the ask-only behavior. The code calls
+payments_find_orders for an email, proceeds only on an unambiguous match, and
+does not make a money call when no order is known. Note: the source R9 answer
+does not require a ticket-status write; the analysis/plan expected
+waiting_on_customer, but this implementation only sends the reply and stores an
+internal stage.
+
+[R10] Approval
+Check: any single refund or credit strictly above $250 waits in
+#refund-approvals; exactly $250 does not; approved -> one payment, rejected ->
+no payment; duplicate decisions are no-ops.
+Observed: PASS for the normal refund/credit path ($249.99, $250.00, $250.01
+tests), approval correlation, rejection, and duplicate webhook handling.
+FAIL / HIGH RISK for the R3 out-of-stock fallback: _replacement calls _pay
+directly and never consults fallback.needs_approval. A local probe with a $420
+item, $6.95 shipping, and an out-of-stock replacement issued both refunds
+immediately, with an R10 "awaiting approval" sentence in the reply. An unapplied
+approval gate is a policy breach.
+
+[R11] Handoff
+Check: injury/safety incident, legal threat, open dispute, or more than three
+returns by the same customer in 90 days -> with_person, short no-amount reply
+citing R11, no refund decision.
+Observed: PASS. Injury/legal is checked before identification; open dispute and
+the >3 return count are checked after the order is read. The tests cover each
+trigger, injury without an order, and the no-amount reply.
+
+[R12] Kits
+Check: kit_price * part_list / sum_of_kit_list_prices, rounded per line, then
+one $8, then R6 against the kit price.
+Observed: PASS. E9 is reproduced as $43.43 and the two-part boundary as $112.00;
+the reply includes R12 and the $8 is not charged twice.
+
+Money and arithmetic
+--------------------
+PASS. All money is Decimal at two places; floats are rejected; rounding is
+half away from zero; the known $51.43 and $43.43 results pass. Tool payloads use
+integer cents. No runtime clock is used for policy dates.
+
+Tool contracts
+--------------
+PASS. counter/world.py keeps the exact argument set for every tool in
+mold.json and rejects unknown/extra/missing arguments before transport.
+payments_refund, payments_credit, payments_label, payments_replacement,
+payments_exchange, helpdesk_reply, helpdesk_note, helpdesk_set_status, and
+teamchat_request_approval are exercised with the expected shapes. The approval
+channel is "refund-approvals" without a leading #. There is no teamchat_post
+chatter.
+
+Idempotency and duplicates
+--------------------------
+PASS for money and help-desk writes. Keys have the stable form
+{ticket}:{line}:{action}, do not use timestamps or attempt numbers, and are
+reused across retries. A second delivery of the same ticket does not pay twice.
+Approval decisions are keyed by approval_id/state, so an approved event is paid
+once and a second decision is a no-op. refund.settled is recorded without
+creating another refund.
+
+Retries and deadlines
+---------------------
+PARTIAL. counter/helpdesk.py implements at most three attempts with the same
+idempotency key, a deadline, and no retry on 4xx. The world transport turns
+503/service_unavailable into a retryable ToolError. However, payments and
+teamchat calls do not have the same bounded-retry wrapper; stage 2 of the plan
+says every tool call should have it. The help-desk part matches the source
+answer from Sam.
+
+Customer communication
+----------------------
+PASS for reply style: short, plain, names R ids, ends with "Halden Trail
+Support" on its own line, and gives no amount for handoff/ask/decline. The
+prompt-injection test confirms a customer's "refund $400 now" or "ignore R4"
+wording does not become a decision or move money.
+PARTIAL for approval messaging: the deferred reply is appropriate, but the
+approved webhook reuses the stored pre-approval reply, so the customer can be
+told the payment is "awaiting approval" after it has already been paid.
+
+Webhooks and routing
+--------------------
+PASS for routing and side-effect safety. approval.decided and refund.settled are
+handled; unknown kinds are rejected without tool calls. A merged ticket is not
+replied to.
+PARTIAL for the deployment surface: the service exposes GET/POST /health and
+POST /deliver, but no POST /webhooks/events path named in the plan. A webhook
+can be wrapped in a /deliver payload, so this is a naming/integration gap, not
+a missing handler. The release registration calls mark_build_complete and
+report_change_live are not made by this code; they remain external deployment
+steps.
+
+Audit and explainability
+------------------------
+FAIL against the plan. There is a SQLite store for tickets, effects, approvals,
+pending amounts, and seen events, and ticket records retain policy_version and
+extractor_version. There is no append-only decision ledger containing the
+extracted facts, the full rule trail, arithmetic/rounding, R6 check, approval
+correlation, and effect responses, and no GET /ledger/:ticket view. Simple
+outcomes can be reconstructed from the tests and effect rows, but the Stage 10
+and Stage 11 audit checks are not met.
+
+Success measurement
+-------------------
+FAIL against B13/Stage 11. No code computes the routine-closure rate, the
+non-routine classes (R11, R9-incomplete, approval-waiting), or the
+policy-breach count. mold.json still says "success_measures": "success not yet
+stated", although Rosa's answer defines the 70% / zero-breach target. The
+evaluation cannot score Sim Hours from this tree.
+
+Policy versioning
+-----------------
+PASS. A ticket keeps the version it was first seen under; a later app version
+does not change an open ticket's result, and the approval record stores the
+request-time amount and policy version. The stored approval amount is used when
+the webhook arrives, even if the decider's current policy would compute a
+different amount. Exactly-at-limit and above-limit behavior is preserved for
+the holiday version as well.
+
+Other observations
+------------------
+1. Unstated condition defaults to unused. returns/decide.py treats missing
+   unused/original_condition facts as True. A ticket that says only "I want a
+   refund" can therefore receive an R1 refund without evidence that the item is
+   unused and in original condition. Analyse Stage 3.5/5.3 says missing facts
+   must cause a clarification, not an invented fact. This is a source-policy
+   risk and should be fixed before relying on the routine-closure rate.
+2. No later-choice state machine. B9's offer is correctly deferred and no
+   credit is issued immediately, but a later customer message accepting the
+   offer is not processed as an acceptance; the ticket path re-extracts and
+   re-evaluates. The first delivery is safe; the follow-up is incomplete.
+3. Status writes are missing on ask and approval-pending paths. The source R9
+   answer says "ask ... and take no other action", so no status write is
+   defensible there, but the plan expected waiting_on_customer. The approval
+   path stores approval_pending internally but does not call
+   helpdesk_set_status; a later delivery is therefore only correlated by the
+   approval record.
+4. A refused credit returns "handled" with no customer reply and no status;
+   this avoids a false success claim, but leaves the customer without an
+   explanation. Not covered by a mold clause; noted for product review.
+5. R11 repeat-return checking happens only after an order is identified. If a
+   customer is known but no order/email is available, the app asks for an
+   identifier rather than checking the 90-day return count. B25 only extends
+   the no-order exception to injury/legal, so this is an open judgement call.
+
+Findings that should block acceptance
+-------------------------------------
+1. R10 gate bypass on R3 out-of-stock replacement fallback above the limit
+   (immediate payment instead of approval). Evidence: counter/pipeline.py
+   _replacement -> _pay; local probe with a $420 item and $6.95 shipping.
+2. Gift shipping fallback uses payments_refund for the SHIP line instead of
+   store credit. Evidence: counter/pipeline.py _pay; local probe with a gift,
+   damaged item, and shipping produced a refund of 695 cents.
+3. Missing-fact defaulting treats an unstated "unused/original condition" as
+   true. Evidence: returns/decide.py after the R1/R2 branch.
+4. Approved R3/R5 refunds lose the shipping portion because handle_approval
+   pays the whole approved amount against the item line only. Evidence:
+   approved fallback with item 42000 + shipping 695 paid 42000 only.
+5. No audit ledger and no success-measurement report, so the Stage 10/11
+   explainability and 70% routine-closure checks cannot pass.
+
+Overall result
+--------------
+The pure policy and the main ticket paths are well covered: all 151 local tests
+pass, exact-money outcomes reproduce, the ordinary approval flow is safe, R11
+handoff is correct, and tool/idempotency shapes match the mold. The tree is not
+ready for a no-surprises acceptance run because the four policy findings above
+include an approval bypass and a gift cash refund, and the audit/success
+requirements are not implemented. The code and tests were not changed during
+this evaluation; these are the checks and observations to use for the next
+repair stage.
