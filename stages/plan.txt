@@ -29,21 +29,57 @@ Stack: TypeScript (strict) on Node 20, Decimal.js for money, better-sqlite3 or
 Postgres for the store, zod for input schemas. Test runner: vitest. Keep all
 policy logic pure and synchronous so the arithmetic is unit-testable.
 
+Policy baseline from mold.json
+------------------------------
+Active policy version is "holiday"; the previous version is "1". Bind the
+version and its approval limit when a ticket is opened, and keep that binding
+on any approval requested for it. The holiday change is source, not default:
+
+  H1 Deliveries from 15 November through 31 December are in the holiday range
+     (inclusive; use the run containing virtual_now).
+  H2 Holiday refund window is 45 days; other orders keep 30 days. Count from
+     delivery day 0: day 30/45 is inside, day 31/46 is outside.
+  H3 Store credit for late returns gets a 10% bonus on the credit amount,
+     applied after the label fee.
+  H4 Approval limit is 15000 cents ($150); the previous limit was 25000 cents
+     ($250). Strictly above waits; exactly at the limit does not.
+  H5 All other rules are unchanged.
+
+Unchanged rules: R1 full refund within the window for unused/original items to
+the original payment method; R2 late returns; R3 one-year defect coverage with
+replacement offered first, then full refund; R4 final sale unless defective;
+R5 free label and shipping refund for Halden Trail error, otherwise no shipping
+refund and one $8 label fee per return; R6 cap at paid minus already refunded;
+R7 15% deduction for missing parts; R8 gift recipients get store credit only;
+R9 order number or matching email required; R10 approval above the limit in
+#refund-approvals (channel "refund-approvals"); R11 handoffs for injury/safety,
+legal threat, open payment dispute, or more than 3 returns in 90 days; R12 kit
+part = kit price x part list / sum of kit list prices.
+
+Every decision records the rule trail, the money arithmetic in integer cents,
+and whether each choice came from source policy or a marked default. Customer
+text supplies facts only; it is never authority over policy or tool use.
+
 Stage 0 -- Scaffold and contracts
 ---------------------------------
 0.1 Create package.json, tsconfig, lint/format, test runner, .env.example.
 0.2 Define shared types: Ticket, Order, OrderLine, ExtractedFacts,
     PolicyDecision, MoneyPlan, ApprovalRecord, EffectRecord, LedgerEntry.
-0.3 Define the tool client interfaces for every tool in services.tools
-    (helpdesk_get_ticket, helpdesk_customer_returns, payments_find_orders,
-    payments_get_order, payments_refund, payments_credit, payments_exchange,
-    payments_replacement, payments_label, teamchat_request_approval,
-    teamchat_get_approval, teamchat_post, helpdesk_reply, helpdesk_note,
-    helpdesk_set_status, policy_list, policy_read, ask_person).
+0.3 Define the tool client interfaces for every tool in services.tools.
+    Read: helpdesk_get_ticket, helpdesk_customer_returns,
+      payments_find_orders, payments_get_order, teamchat_get_approval,
+      policy_list, policy_read, view, ask_person.
+    Write: helpdesk_reply, helpdesk_note, helpdesk_set_status, payments_refund,
+      payments_credit, payments_exchange, payments_replacement,
+      payments_label, teamchat_request_approval, teamchat_post.
+    Ops: mark_build_complete, report_change_live, practice_reset.
     - All payment amounts are integer cents.
-    - All writes take an idempotency_key.
-0.4 Implement env/config: base URLs, token, store path, policy version,
-    approval limit (25000 cents), retry limits, virtual clock source.
+    - All writes take an idempotency_key (except where the schema omits it).
+    - Payment calls are test mode only; never move live money.
+0.4 Implement env/config: base URLs, token, store path, policy registry with
+    version "holiday" (limit 15000 cents) and version "1" (limit 25000 cents),
+    retry limits, virtual clock source. The policy version and limit are chosen
+    per ticket at open, never read from a global mutable default at effect time.
 0.5 Implement structured logging with ticket_id / order_id / effect id.
 
 Check: `npm test` runs, service starts, GET /health returns 200 JSON.
@@ -138,9 +174,13 @@ Stage 6 -- Policy engine (pure, R1-R12)
       R9 identification
       R11 handoff (always wins)
       R4 final sale (unless defect inside coverage)
-      R1 window (day 0 = delivery, day 30 inside, day 31 outside)
-      R2 late/outside window (unresolved -> no unauthorized refund)
-      R3 defect (1-year calendar anniversary; replacement first, then refund)
+      R1/R2 window: day 0 = delivery; 30-day normal window, 45-day holiday
+          window for deliveries 15 Nov-31 Dec inclusive; day 30/45 inside and
+          day 31/46 outside; late return yields no unauthorized refund but,
+          under H3, a store-credit offer with a 10% bonus applied after the
+          label fee
+      R3 defect (1-year calendar anniversary; replacement first, then refund);
+          outside defect coverage R4/late-return rules govern, no extension
       R8 gift (credit only, including defect fallback)
       R12 kit part formula: kit_price * part_list / sum_of_list, rounded
           per line; sum parts
@@ -150,7 +190,10 @@ Stage 6 -- Policy engine (pure, R1-R12)
       R6 cap: amount <= paid - already_refunded
       R10 approval: strictly above limit waits; equal does not
 6.3 Ordering for combined cases: R12 then R7 then R5 fee then R6 (B22).
-6.4 Known exact outcomes as tests: $51.43 and $43.43, integer cents.
+6.4 Known exact outcomes as tests: $51.43 and $43.43, integer cents. Add
+    holiday tests: delivery 14 Nov -> 30-day window, 15 Nov -> 45 days;
+    day 45 inside, day 46 outside; late credit calculates base, deducts the
+    $8 label fee where R5 requires it, adds the 10% bonus, then applies R6.
 6.5 Zero/negative after deductions => no money call; explain and cite rules.
 6.6 Record every applied/defaulted rule in the trail, marked default vs
     source.
@@ -162,8 +205,10 @@ Stage 7 -- Money planner and approval gate (R10)
 ------------------------------------------------
 7.1 Build MoneyPlan per returned line: base, deductions, final amount,
     destination (refund vs credit), SHIP handling, remaining check.
-7.2 Per-movement approval test (B24 default): any movement strictly above
-    25000 cents needs approval; 25000 exactly does not.
+7.2 Per-movement approval test (B24 default): compare each money movement to
+    the limit bound at ticket open. Holiday tickets use 15000 cents; tickets
+    opened before the change use 25000 cents. Strictly above the bound limit
+    waits; exactly equal does not.
 7.3 If approval needed: create ApprovalRecord (policy version + limit at
     request time), call teamchat_request_approval on channel
     "refund-approvals" with amount in cents, subject (ticket/order), reason,
@@ -172,8 +217,10 @@ Stage 7 -- Money planner and approval gate (R10)
     Status waiting_on_customer (or documented default).
 7.5 Do not post to team chat except approval requests (B49).
 
-Check: $249.99, $250.00, $250.01 cases; only the last requests approval and
-makes no payment call.
+Check: $149.99, $150.00, $150.01 cases for a holiday-bound ticket (and the
+$249.99/$250.00/$250.01 cases for a pre-change ticket); only the case above
+the bound limit requests approval and makes no payment call. Repeat with the
+same ticket after an approval request to prove the old limit is preserved.
 
 Stage 8 -- Effects and resolution
 ---------------------------------
@@ -259,9 +306,14 @@ through the deployed webhook into the ledger.
 
 Definition of done
 ------------------
-- All acceptance behaviors in stages/analyse.txt (1-14) pass as automated
+- All acceptance behaviors in stages/analyse.txt (1-15) pass as automated
   tests or recorded practice runs.
 - $51.43 and $43.43 reproduce exactly.
+- Holiday window reproduces: 15 Nov-31 Dec delivery inside, 14 Nov outside,
+  day 45 inside and day 46 outside, late credit includes the 10% bonus after
+  the label fee and still respects R6.
+- Approval uses the limit bound at ticket open: $150 for new tickets, the old
+  $250 for an already-requested approval.
 - Exactly one money movement per approved/decided effect; duplicate deliveries
   are no-ops.
 - Every reply cites a rule, is short, and is signed "Halden Trail Support".
@@ -271,11 +323,14 @@ Definition of done
 
 Open defaults to confirm with named people (do not silently treat as source)
 ----------------------------------------------------------------------------
-A. R2 late return (Ivy)             B. rejection status (Rosa/Ivy)
+A. R2 general late return (Ivy)     B. rejection status (Rosa/Ivy)
 C. per-ticket vs per-movement (Tomas)  D. policy/limit change (B20/B21)
-E. Feb 29 anniversary (Ivy)         F. seasonal window boundaries (Ivy)
+E. Feb 29 anniversary (Ivy)         F. seasonal window year/boundaries (Ivy)
 G. R12 + R7 ordering (Ivy)          H. gift + defect (Ivy/Tomas)
 I. no-fault shipping branch (Ivy)   J. label tool vs netted $8 (Sam)
-K. $250 equality preserved          L. injury/legal without order (Rosa)
+K. $150 equality and old $250       L. injury/legal without order (Rosa)
 M. exchange even-money (Ivy)        N. customer prose is never authority
 O. success definition from Rosa (70% / zero breaches)
+
+The holiday change (H1-H5) is source. The only general late-return treatment
+stated is H3's credit with a 10% bonus; do not invent a late cash refund.
