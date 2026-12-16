@@ -1,0 +1,3 @@
+Packages to implement, besides the tests that are already here:
+counter: cents, env, helpdesk, kinds, payments, pipeline, server, store, teamchat, world
+returns: decide, decision, extract, money, render, versions
