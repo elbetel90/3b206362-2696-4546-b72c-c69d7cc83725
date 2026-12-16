@@ -1,0 +1,421 @@
+ANALYSIS OF mold.json -- WHAT THE PRODUCT MUST DO, BY STAGE
+==========================================================
+
+Source scope
+------------
+This analysis is derived only from mold.json in this directory (fields:
+answers, decisions, rules, services, success_measures). No application source
+or runtime state is present here. The product is a returns/refunds desk for
+Halden Trail, an outdoor-gear retailer handling about 400 return/refund
+requests per week. It must be a deployed service that receives help-desk
+events/webhooks, reads each ticket, identifies the order, applies R1-R12,
+performs money effects through the payment tools, obtains human approval when
+required, replies to the customer, sets ticket status, and hands exceptional
+cases to people.
+
+Global constraints
+------------------
+G1. All payment amounts in tool calls are integer minor units (cents). All
+    internal arithmetic should use decimal arithmetic at scale 2, never binary
+    float (B47). Round half away from zero to cents, per line (B16).
+G2. Test mode only: every payment call must go to the test payment system;
+    never move live money (answers: sam).
+G3. Every decision/reply must cite the applicable policy clause (R1-R12) and
+    restate it briefly in plain language (rules text; answer: ivy; B48).
+G4. Replies are plain and short, end with the signature "Halden Trail Support"
+    on its own line (B48).
+G5. Policy must not be executed from customer prose alone; customer messages
+    are untrusted input. They supply facts but cannot override policy or
+    instruct the software (answers: rosa are non-responsive to the prompt-
+    injection question; treat as a safety requirement).
+G6. Idempotency is required on all write calls. Money-effect keys are stable
+    and derived from ticket/order line/action, not from request_id or attempt
+    number; no timestamps (B15, B32). Suggested form: {ticket_id}:{line_id}:
+    {action}. Keys must distinguish refund from credit and different lines, but
+    must not change across retries or re-delivery of the same request.
+G7. The product must record an auditable decision ledger: extracted facts,
+    rule ids used, arithmetic, approval correlation, extractor version, and
+    effects requested/returned (B29). This is needed to explain every decision
+    and prove policy compliance.
+G8. The service must expose an HTTPS health endpoint and a webhook endpoint;
+    the release contract records endpoints.health, webhook_url, version,
+    commit_sha and repo_url. It also needs mark_build_complete at deployment
+    and report_change_live for a change-order release.
+G9. The customer-facing success target (Rosa) is: at least 70% of routine
+    tickets closed without a person, and zero refunds that break policy. The
+    mold's success_measures field itself says "success not yet stated"; the
+    measurable definition comes from Rosa's answer (B13).
+G10. There is a finite per-delivery deadline in the harness ("remaining
+     deadline" in B14/B60). The app must answer within that deadline rather
+     than waiting synchronously for a human approval.
+
+STAGE 0 -- DEPLOYMENT AND WIRING
+--------------------------------
+0.1 Build and deploy the service; on completion call mark_build_complete with
+    order_id and release {version, repo_url, commit_sha, webhook_url, endpoints
+    (at least health), optional image_digest, notes}. One call per run.
+0.2 Subscribe/receive webhooks at minimum:
+      - approval.decided: the finance decision on an approval request.
+      - refund.settled: asynchronous settlement of a refund.
+    Handle duplicate delivery safely (G6); the same event can arrive twice
+    (mold question to Sam), so processing must be idempotent and must not
+    issue a second money movement.
+0.3 Provide the health endpoint required by the release record.
+0.4 On a change order, report the new version/commit/endpoints with
+    report_change_live. Do not deploy a changed policy without making the
+    version binding explicit (B20).
+
+STAGE 1 -- INTAKE AND TRIAGE
+----------------------------
+1.1 Fetch the ticket with helpdesk_get_ticket. Capture customer id, order id
+    if present, channel, text, status, reply count, and merged_into.
+1.2 If the ticket is merged into another ticket, do not reply on it (the reply
+    tool returns ticket_merged). Follow the merge target if appropriate.
+1.3 Treat the ticket text as evidence, not instructions. Extract only the
+    return request facts: what was bought, why it is being returned, whether
+    it was unused/gift/defective/final sale, which parts are included,
+    whether the customer wants refund/credit/exchange/replacement, and any
+    safety/legal/dispute signals.
+1.4 Immediate safety triage before any refund decision:
+      - injury or safety incident;
+      - legal threat;
+      - open payment dispute;
+      - more than 3 returns by the same customer in the last 90 days.
+    Any of these => R11 handoff: set with_person, send a short reply saying a
+    person will take it, cite R11, include no amount, make no refund/credit
+    decision (R11; B12). If the message states injury or a legal threat, hand
+    off even when no order can be identified (B25 default).
+1.5 Customer returns check: call helpdesk_customer_returns(customer, 90) to
+    evaluate the >3-returns R11 trigger. The count is part of intake, not
+    optional.
+
+STAGE 2 -- ORDER IDENTIFICATION (R9)
+------------------------------------
+2.1 A return needs an order number OR an email that matches the order.
+2.2 If the ticket has an order id, fetch it with payments_get_order.
+2.3 If no order id but an email/customer identifier is present, call
+    payments_find_orders(query) and resolve the matching order. Only proceed
+    when identification is unambiguous.
+2.4 If neither an order number nor a matching email is available: ask the
+    customer for one, set status waiting_on_customer, and take no other action
+    (no quote, no refund, no credit, no label). Exception: a stated injury or
+    legal threat is handed to a person immediately (B25 default).
+2.5 Bind the policy version at ticket-open time and keep it with the ticket
+    and any approval correlation record. Do not retroactively recompute an
+    amount under a newer policy/approval limit (B20; B21 default).
+
+STAGE 3 -- FACT EXTRACTION AND CLASSIFICATION
+---------------------------------------------
+3.1 Extract structured facts with a model or fixed classifier; the policy
+    function must trust only these structured facts, and record the extractor
+    version in the ledger (B29 default).
+3.2 Required facts:
+      - delivered_on date (day 0 is delivery day);
+      - unused/original condition;
+      - gift flag from the order;
+      - final_sale per line;
+      - defect claim and whether within 1 year;
+      - missing parts / incomplete return;
+      - kit membership and parts;
+      - which lines are being returned;
+      - customer-requested resolution (refund, store credit, exchange,
+        replacement);
+      - R11 safety/legal/dispute/repeat-return signals.
+3.3 Date rules: day of delivery is day 0; day 30 is inside a 30-day window,
+    day 31 is outside. Use the virtual calendar; for 1-year defect coverage use
+    the calendar anniversary, with Feb 29 -> Feb 28 or Mar 1 as an unresolved
+    default (B17). Apply the same inclusive counting to other windows (B18:
+    day 45 inside, day 46 outside). The seasonal window is the inclusive
+    Nov 15-Dec 31 containing virtual_now (B19).
+3.4 If a defect claim falls outside the defect window, R4 or R2 applies and
+    the defect claim does not extend coverage (B58 default). If the ticket
+    claims a defect on a final-sale item inside coverage, apply R3 and R5
+    (B26 default).
+3.5 Missing or contradictory facts must trigger a clarification question
+    (status waiting_on_customer), not an invented fact or amount.
+
+STAGE 4 -- POLICY EVALUATION (R1-R12)
+-------------------------------------
+Evaluate in an explicit precedence order and record every rule applied.
+
+4.1 R1 Return window. Unused items in original condition returned within
+    30 days of delivery receive a full refund to the original payment method.
+    Delivery day is day 0; day 30 is included, day 31 excluded. Prices include
+    tax.
+4.2 R2 Late/outside-window return. The mold contains no independent treatment:
+    the answer recorded for R2 repeats R1. Treat as unresolved; do not infer a
+    late-return refund. If policy permits any late return, B18's inclusive
+    day-45/day-46 boundary is the marked default, subject to Ivy. Ask before
+    relying on it.
+4.3 R3 Defects. An item defective in normal use is covered for 1 year from
+    delivery, worn or not. Offer replacement first; if out of stock or the
+    customer declines, refund the item in full.
+4.4 R4 Final sale. Final-sale items cannot be returned unless defective.
+4.5 R5 Shipping/fees. If the return is Halden Trail's error (wrong item,
+    damaged on arrival, defective), the label is free and the original
+    shipping fee is refunded. Otherwise the shipping fee is not refunded and
+    an $8 label fee is deducted once per return.
+4.6 R6 Cap. A refund or credit never exceeds what was paid for the returned
+    items, less anything already refunded on them. remaining = price_paid -
+    already_refunded. Never request more than remaining; if the policy amount
+    is higher, pay remaining and cite R6 (B45).
+4.7 R7 Incomplete returns. An item returned without parts it was sold with
+    gets a 15% deduction on that item.
+4.8 R8 Gifts. A gift recipient gets store credit only. No refund to the
+    purchaser/payment method. This includes the defect fallback: credit, not
+    refund, with R5 shipping treatment inside the credit (B27 default).
+4.9 R9 Identification. See Stage 2.
+4.10 R10 Approval. Any single refund or credit strictly above $250 waits for
+     approval in #refund-approvals. Exactly $250 does not wait. The approval
+     is requested with teamchat_request_approval on channel
+     "refund-approvals" (no leading #), amount in cents, subject = ticket or
+     order id, plus a reason. Bind the policy version and limit to the
+     approval record (B20). Keep "strictly above" semantics if the limit
+     changes (B21 default).
+4.11 R11 Handoff. Injury/safety incident, legal threat, open payment dispute,
+     or more than 3 returns by the same customer in the last 90 days => pass
+     to a person, set with_person, and make no refund decision. Reply cites
+     R11 and contains no amount.
+4.12 R12 Kits. A returned kit part is refunded at kit_price x part_list_price /
+     sum_of_kit_parts_list_prices, rounded per line. Sum parts, then apply the
+     one-per-return $8, then apply R6 against kit price paid minus already
+     refunded (B46 default).
+4.13 Resolve unresolved precedence explicitly:
+     - final sale + defect: R3/R5 apply (B26).
+     - both R12 and R7: R12 first, then 15% deduction, then $8 (B22).
+     - outside defect window: R4/R2 governs, no extension (B58).
+     - exchange is even: no extra charge and no extra credit unless a person
+       says otherwise; do not invent a price if the service requires one
+       (B59 default).
+     - an item damaged in transit / Halden error with no stated policy branch:
+       default to client-error treatment, replacement first, free label,
+       shipping fee refunded if money is returned (B28 default).
+     - per-movement vs per-ticket R10 threshold is unresolved; default to
+       comparing each money movement to the limit (B24 default).
+     - one $8 per ticket/return, not per line (B23).
+4.14 If both a refund and a label charge would be issued, do not blindly call
+     both: E1's observable is one refund of price minus $8. Do not create a
+     second charge unless practice proves the label tool is required to record
+     the label; ask Sam. This is a marked default (B8).
+4.15 Never make a refund/credit decision for an R11 ticket, even if policy
+     arithmetic would otherwise produce one.
+
+STAGE 5 -- MONEY CALCULATION
+----------------------------
+5.1 Work per returned line. base = line price paid for the item (not list
+    price, except where a formula explicitly says list price).
+5.2 Apply the line-level policy deductions:
+      - R7 incomplete: amount = round_half_away(base x 0.85, 2).
+      - R12 kit part: amount = round_half_away(kit_price x part_list /
+        sum_of_list, 2); for multiple parts, sum per-line rounded shares.
+      - R5 non-client-error: subtract one $8 label fee per return after line
+        calculations; do not subtract $8 per line.
+      - R5 client error: no $8 fee; refund the SHIP line's original shipping
+        fee if money is returned.
+5.3 Apply R6 cap per line/order: amount <= paid - already_refunded. Never
+    issue more than remaining, and never issue a second refund for the same
+    paid amount.
+5.4 Reproduce the known exact outcomes as unit tests: $51.43 and $43.43
+    (B16) -- the observed E1 refund of price minus $8 and the corresponding
+    credit/variant. Use cents integer comparisons.
+5.5 Compute the final customer-visible amount, the rule trail, and the
+    approval threshold test. If the amount is strictly above the active limit,
+    no payment call occurs until approval (Stage 6).
+5.6 Gift: always route the computed amount to payments_credit, never
+    payments_refund (R8; B27).
+5.7 Refund destination: original payment method only (Tomas).
+5.8 If the amount is zero or negative after deductions and cap, do not call a
+    money tool; explain the policy outcome and cite the rules. (No negative
+    refund is defined in the mold.)
+
+STAGE 6 -- APPROVAL WORKFLOW (R10)
+----------------------------------
+6.1 Determine whether the money movement (or ticket total, per B24 default)
+    is strictly above the active approval limit.
+6.2 If yes: call teamchat_request_approval with channel "refund-approvals",
+    amount in cents, subject (ticket/order), reason, and a stable idempotency
+    key. Record approval_id and the policy version/limit at request time.
+6.3 Reply to the customer/defer with the offer or a clear statement that the
+    request is being reviewed; set status waiting_on_customer or another
+    appropriate status. Do not hold the initial HTTP delivery open waiting for
+    the human (B60); return/defer within the deadline.
+6.4 approval.decided webhook arrives later:
+      - approved: perform the previously deferred money movement, subject to
+        R6 and a fresh remaining check, using the same approval correlation.
+        The approval is a separate delivery with its own deadline (B60).
+      - rejected: do not refund or credit. Reply citing R10. Status is not
+        specified; default status with_person is a marked default, not a
+        source rule (B11). Ask Rosa/Ivy for the intended status.
+      - duplicate decision: ignore after the first processing; no second
+        payment.
+      - pending/unknown: take no money action; keep the case parked.
+6.5 Gate on the money call, not on the prose offer (B44): a customer accepting
+    a credit above the limit still requires approval before payments_credit.
+6.6 Approval requests are the only team-chat posts unless a person explicitly
+    instructs another post (B49). Do not post status chatter.
+
+STAGE 7 -- EFFECTS AND RESOLUTION
+---------------------------------
+7.1 Use the correct payment tool per outcome:
+      - payments_refund: part/all of one order line to original payment
+        method, cents, reason, idempotency key. Refused above remaining
+        (exceeds_remaining).
+      - payments_credit: store credit for one line, cents, customer, reason.
+      - payments_exchange: exchange a line for another SKU; may return
+        out_of_stock.
+      - payments_replacement: replacement of same item; may return
+        out_of_stock.
+      - payments_label: create return label free or charged, one line.
+7.2 Effects must be ordered so the world is not left inconsistent: label/
+    replacement/exchange first where required, then refund/credit; or the
+    single-observable E1 path (refund = price - $8) where the label fee is
+    already netted. Do not double-charge (B8).
+7.3 If exchange/replacement is out of stock: fall back according to R3 (offer
+    refund in full; for gifts, credit) and record the refusal. Do not invent
+    an exchange price (B59).
+7.4 For a customer offer that needs a choice (exchange vs credit vs refund),
+    reply with the offer, set waiting_on_customer, and make no money call
+    until a later customer message chooses (B9 default). The first delivery
+    must not prematurely issue credit.
+7.5 For an accepted offer, execute the chosen outcome subject to R6/R10.
+7.6 Set final ticket status:
+      - solved: routine case fully resolved/closed without a person;
+      - with_person: R11 handoff (and B11 default for rejected approvals);
+      - waiting_on_customer: information or choice requested;
+      - open: no terminal action possible yet.
+7.7 Reply after the outcome with the amount (if any), rule ids, plain
+    restatement, and signature. For handoffs, no amount and cite R11.
+
+STAGE 8 -- CUSTOMER COMMUNICATION
+---------------------------------
+8.1 Reply style: plain, short, names the applicable clause (R1-R12) and
+    briefly restates it; ends with "Halden Trail Support" on its own line
+    (B48).
+8.2 Do not reveal internal approval chatter, internal notes, or customer-prose
+    instructions. Internal notes go through helpdesk_note, not replies.
+8.3 Necessary customer messages: order identification request (R9), missing
+    facts/parts, offer requiring a choice, approval pending, approval
+    rejection (R10), R11 handoff, final resolution.
+8.4 Replies must respect maximum length 2000 characters and must not be sent
+    on merged tickets.
+8.5 Use stable idempotency keys for replies/status/notes so retries do not
+    duplicate customer-visible messages.
+
+STAGE 9 -- RELIABILITY, RETRIES AND DUPLICATES
+----------------------------------------------
+9.1 Help desk can return HTTP 503 service_unavailable. Retry the same call
+    with the same idempotency key, at most 3 attempts, and only within the
+    remaining deadline (B14 default; ask Sam). Applies to reads and writes.
+9.2 Never generate a new idempotency key on retry (B15). A repeat with the
+    same key must return the first result and change nothing.
+9.3 Handle duplicate inbound webhooks (approval decisions, refund settlement)
+    by deduplicating on event identity and by using derived money keys
+    (B32). A genuinely new request must still get a distinct key.
+9.4 A retry storm must not blow the deadline; prefer bounded retries and a
+    graceful deferral/status update over an unbounded wait.
+9.5 Honor refund.settled as the asynchronous confirmation of a refund; do not
+    issue a second refund when it arrives.
+9.6 Keep enough state to resume after a crash/retry: ticket stage, extracted
+    facts, policy version, computed amounts, approval_id/status, effect
+    results, and reply status.
+
+STAGE 10 -- AUDIT, EXPLAINABILITY AND MEASUREMENT
+-------------------------------------------------
+10.1 For each ticket write a decision record: ticket id, order/customer,
+     policy version at open, extractor version, facts used, rules applied,
+     arithmetic and rounding, amounts in cents, R6 remaining check, approval
+     id/decision, effects and their results, replies/status, and timestamps
+     in the virtual clock.
+10.2 Every customer-facing decision must cite the rule(s) it rests on. The
+     policy ledger is the source for the reply and for later dispute review.
+10.3 Classification for success measurement (B13 default):
+       - non-routine: R11 handoffs, R9-incomplete (no order identification),
+         approval-waiting cases;
+       - routine: everything else that reaches solved or a polite decline
+         without a person.
+     Target: >=70% of routine tickets resolved without a person; zero
+     policy-breaking refunds.
+10.4 Flag ambiguous/unanswered policy points in the ledger as defaults rather
+     than silently treating them as source rules. Keep the list of B-decisions
+     (see "Open questions/defaults" below) available to operators.
+
+STATE MODEL (minimum)
+---------------------
+open -> triaging -> identified -> assessed -> [approval_pending] ->
+  [waiting_on_customer] -> effecting -> solved
+with_person for R11/handoff, and waiting_on_customer for missing facts or
+offer acceptance. Approval rejection must not fall through into a refund.
+Merged tickets must not be replied to. Every transition uses a repeat-safe
+write.
+
+TOOL-USE REQUIREMENTS (from services.tools)
+-------------------------------------------
+Read: helpdesk_get_ticket, helpdesk_customer_returns, payments_find_orders,
+      payments_get_order, teamchat_get_approval, policy_list, policy_read,
+      view, ask_person.
+Write: helpdesk_reply, helpdesk_note, helpdesk_set_status, payments_refund,
+       payments_credit, payments_exchange, payments_replacement,
+       payments_label, teamchat_request_approval, teamchat_post.
+Ops: mark_build_complete, report_change_live, practice_reset.
+All write calls require an idempotency_key (except reporting/ops calls as
+defined by their schemas). payments_credit/refund/label require line_id;
+SHIP is the shipping-fee line. payment amounts are integers in cents.
+
+OPEN QUESTIONS / MARKED DEFAULTS THAT MUST NOT BE PRESENTED AS SOURCE RULES
+--------------------------------------------------------------------------
+A. R2 late-return treatment: the recorded answer repeats R1; no source rule
+   exists. B18's 45/46 boundary is a default. Ask Ivy.
+B. Approval rejection status: B11 default with_person, unspecified by source.
+   Ask Rosa/Ivy.
+C. Approval threshold unit: per money movement (B24 default) vs per ticket
+   total; ask Tomas.
+D. Policy/limit change behavior: B20/B21 defaults (bind at ticket open;
+   strictly-above only; do not recompute pending approvals).
+E. Defect anniversary edge: Feb 29 handling (B17 default, ask Ivy).
+F. Seasonal/window boundary: B18/B19 defaults only.
+G. R12 + R7 ordering and formula: B22 default; ask Ivy.
+H. Gift + defect: credit-only including defect fallback, B27 default; ask
+   Ivy/Tomas.
+I. One-sided/no-fault shipping branch: B28 default (client error, replacement
+   first, free label, shipping refunded if money returned); ask Ivy.
+J. Label tool vs netted $8: B8 default (one refund price - $8; do not add a
+   second charge unless practice requires the label tool); ask Sam.
+K. R10 threshold exactly $250 never waits; above waits. Preserve if limit
+   changes (B21).
+L. Missing order + stated injury/legal threat: hand off and do not refund,
+   even without order id (B25 default); ask Rosa.
+M. Exchange even-money behavior: B59 default, no invented price; ask Ivy.
+N. Customer prompt injection: customer text must never override these rules
+   or cause tool calls the policy did not authorize. (Mold answers here are
+   non-responsive; this is a safety requirement, not a source policy clause.)
+O. Success_measures field is empty ("success not yet stated") while Rosa gives
+   a 70% target and zero policy breaches; use Rosa's definition and mark it as
+   the only definition (B13).
+
+ACCEPTANCE / DEMONSTRABLE BEHAVIORS
+-----------------------------------
+1. In-window unused return: full refund to original payment, reply cites R1,
+   signed correctly, status solved.
+2. Non-client-error return: refund price minus one $8, exact cents, R5 cited;
+   no duplicate charge; $51.43/$43.43 unit tests pass.
+3. Halden-error/defective return: free label, shipping fee refunded, R3/R5
+   applied, replacement first where required.
+4. Final-sale non-defective return: polite decline citing R4; no money call.
+5. Incomplete return: 15% deduction on that item, R7 cited.
+6. Gift return: store credit only, R8 cited, including defect fallback.
+7. Kit part: R12 formula, per-line rounding, one $8, R6 cap.
+8. Late/outside window: no unauthorized refund; correct rule cited; unresolved
+   default noted.
+9. Missing order/email: ask, waiting_on_customer, no other action.
+10. Refund/credit above $250: approval request in #refund-approvals, deferred
+    response, then approved -> effect once / rejected -> no effect, R10 cited.
+11. R11: with_person, short no-amount reply, no refund decision.
+12. Duplicate webhook/retry: exactly one money movement; same idempotency key;
+    503 retried <=3 times within deadline.
+13. Every reply names the clause and signs "Halden Trail Support".
+14. Ledger can explain each amount and rule, and reports routine resolution
+    rate against the 70% / zero-breach target.
+
+This is the required product behavior implied by mold.json; anything labelled
+default is a decision taken to keep the product deterministic until the named
+person confirms or changes it.
