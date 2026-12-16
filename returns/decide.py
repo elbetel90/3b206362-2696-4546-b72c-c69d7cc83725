@@ -18,9 +18,9 @@ def refund_window_days(delivered_on, virtual_now, policy_version="1"):
     # in the season containing virtual_now.
     today = _date(virtual_now)
     delivered = _date(delivered_on)
-    if today.month == 11 and today.day >= 15 or today.month == 12:
-        if delivered.year == today.year and (delivered.month, delivered.day) >= (11, 15):
-            return policy["holiday_refund_days"]
+    season_year = today.year if (today.month, today.day) >= (11, 15) else today.year - 1
+    if delivered.year == season_year and (11, 15) <= (delivered.month, delivered.day) <= (12, 31):
+        return policy["holiday_refund_days"]
     return policy["refund_days"]
 
 
@@ -80,7 +80,7 @@ def decide(facts, policy_version="1", policy=None):
             clauses.append("R4")
         gift = bool(facts.get("gift_recipient") or facts.get("gift_recipient_speaking") or facts.get("gift"))
         declined = bool(facts.get("replacement_declined") or facts.get("replacement_out_of_stock"))
-        if not declined and not gift:
+        if not declined:
             return Decision("replacement", clauses, fallback_amount=fallback,
                             free_label=True, policy_version=version)
         amount = fallback
@@ -92,22 +92,27 @@ def decide(facts, policy_version="1", policy=None):
             return _money_decision("credit", amount, clauses, facts, bound, version)
         return _money_decision("refund", amount, clauses, facts, bound, version)
 
-    # Only unused items in original condition qualify for the ordinary R1/R2 path.
+    # Only unused items in original condition qualify for the ordinary R1 path.
+    # Never turn missing condition or date evidence into a refund or a decline.
     unused = facts.get("unused")
     wear = facts.get("worn_or_unused")
-    if unused is None:
-        unused = (wear == "unused") if wear is not None else True
+    if unused is None and wear is not None:
+        unused = wear == "unused"
     original = facts.get("original_condition")
-    if original is None:
-        # Preserve the existing default for unstated condition; an explicit
-        # false still excludes the item from the ordinary return path.
-        original = True
-    if not unused or not original:
-        return Decision("no_return", ["R1"], policy_version=version)
+
+    if age is None or age < 0:
+        return Decision("ask_facts", ["R1"], policy_version=version)
 
     # R1 is inclusive: delivery is day zero and day 30 is in the window.
-    window = refund_window_days(delivered or "2000-01-01", today or delivered or "2000-01-01", version)
-    if age is not None and 0 <= age <= window:
+    window = refund_window_days(delivered, today, version)
+    if unused is False or original is False:
+        clause = "R2" if age > window else "R1"
+        return Decision("no_return", [clause], policy_version=version)
+    if 0 <= age <= window:
+        # R12 itself defines the returned kit-part amount; kit facts therefore
+        # supply the eligibility evidence for that specific path.
+        if (unused is None or original is None) and not facts.get("kit"):
+            return Decision("ask_facts", ["R1"], policy_version=version)
         kind = "credit" if (facts.get("gift_recipient") or facts.get("gift_recipient_speaking") or facts.get("gift")) else "refund"
         clauses = ["R1"]
         amount, arithmetic_clauses = _ordinary_amount(facts, error_return=False)
@@ -123,14 +128,29 @@ def decide(facts, policy_version="1", policy=None):
     # marked default implement a 60-day store-credit/exchange offer, not payment.
     if age is not None and window < age <= bound["late_days"]:
         clauses = ["R2"]
+        if ((facts.get("wants_credit") or facts.get("requested_resolution") == "credit") and
+                (unused is None or original is None) and not facts.get("kit")):
+            return Decision("ask_facts", clauses, policy_version=version)
         exchange_amount, arithmetic_clauses = _ordinary_amount(facts, error_return=False)
         clauses.extend(arithmetic_clauses)
-        exchange_amount, cap_hit = _cap(exchange_amount, facts, _base_amount(facts))
-        if cap_hit:
+        exchange_amount, exchange_cap = _cap(exchange_amount, facts, _base_amount(facts))
+        if exchange_cap:
             clauses.append("R6")
-        credit_amount = money(exchange_amount * Decimal(bound["late_credit_bonus"]))
-        return Decision("credit_offer", clauses, amount=credit_amount,
-                        exchange=True, exchange_amount=exchange_amount,
+        credit_offer_amount = money(exchange_amount * Decimal(bound["late_credit_bonus"]))
+        gift = bool(facts.get("gift_recipient") or facts.get("gift_recipient_speaking") or facts.get("gift"))
+        if facts.get("wants_credit") or (gift and facts.get("requested_resolution") == "credit"):
+            credit_amount, credit_cap = _cap(credit_offer_amount, facts, _base_amount(facts))
+            credit_clauses = list(clauses)
+            if credit_cap and "R6" not in credit_clauses:
+                credit_clauses.append("R6")
+            if gift:
+                credit_clauses.append("R8")
+            return _money_decision("credit", credit_amount, credit_clauses, facts, bound, version)
+        if facts.get("wants_exchange") or facts.get("requested_resolution") == "exchange":
+            return Decision("exchange", clauses, exchange_amount=exchange_amount,
+                            policy_version=version)
+        return Decision("credit_offer", clauses, amount=credit_offer_amount,
+                        exchange=not gift, exchange_amount=exchange_amount if not gift else None,
                         policy_version=version)
 
     clauses = ["R2"] if age is not None and age > window else ["R1"]
@@ -197,13 +217,28 @@ def _base_amount(facts):
 
 def _cap(amount, facts, default_paid):
     amount = money(amount)
-    paid = _amount(facts.get("remaining", default_paid))
-    if amount > paid:
-        return paid, True
+    facts = facts or {}
+
+    # Prefer an explicit remaining balance, but never let stale or incomplete
+    # structured data increase the cap above paid minus prior money movements.
+    paid_value = facts.get("price_paid")
+    if paid_value is None:
+        paid_value = default_paid
+    paid = _amount(paid_value)
+    already_returned = _amount(facts.get("already_refunded", facts.get("refunded", "0")))
+    already_credited = _amount(facts.get("already_credited", facts.get("credited", "0")))
+    derived_remaining = max(paid - already_returned - already_credited, ZERO)
+    remaining = _amount(facts["remaining"]) if facts.get("remaining") is not None else derived_remaining
+    remaining = min(remaining, derived_remaining)
+    if amount > remaining:
+        return remaining, True
     return amount, False
 
 
 def _money_decision(kind, amount, clauses, facts, policy, version):
+    amount = money(amount)
+    if amount <= ZERO:
+        return Decision("no_refund", clauses, policy_version=version)
     limit = money(policy["approval_limit"])
     needs_approval = amount > limit
     if needs_approval and "R10" not in clauses:

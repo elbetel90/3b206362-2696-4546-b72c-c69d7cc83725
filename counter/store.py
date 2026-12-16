@@ -166,9 +166,12 @@ class Store(object):
             row = self._db.execute("SELECT * FROM approvals WHERE approval_id=?", (str(approval_id),)).fetchone()
             if not row:
                 return None
-            if row["state"] != "pending":
+            current_state = row["state"]
+            completing = state == "completed" and current_state in ("approved", "rejected")
+            deciding = current_state == "pending" and state in ("approved", "rejected")
+            if not (completing or deciding):
                 return _approval_row(row)
-            self._db.execute("UPDATE approvals SET state=?,event_id=?,decision_data=? WHERE approval_id=?",
+            self._db.execute("UPDATE approvals SET state=?,event_id=COALESCE(event_id,?),decision_data=COALESCE(decision_data,?) WHERE approval_id=?",
                              (str(state), event_id, _dumps(decision_data) if decision_data is not None else None,
                               str(approval_id)))
             return self.approval_by_id(approval_id)

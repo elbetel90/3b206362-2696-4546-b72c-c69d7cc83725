@@ -17,7 +17,7 @@ KEYS = (
 )
 
 _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
-_ORDER = re.compile(r"\b(?:HO|ORD|ORDER)[- #]?[A-Z0-9][A-Z0-9-]*\b", re.I)
+_ORDER = re.compile(r"\b(?P<prefixed>(?:HO|ORD)(?:[- #]?[0-9][A-Z0-9-]*|[- #]+[A-Z][A-Z0-9-]*))\b|\bORDER[- #]+(?!NUMBER\b|NO\b|ID\b)(?P<plain>[A-Z0-9][A-Z0-9-]*)\b", re.I)
 
 
 def extract(text):
@@ -25,6 +25,7 @@ def extract(text):
     lowered = raw.lower()
     email_match = _EMAIL.search(raw)
     order_match = _ORDER.search(raw)
+    order_number = (order_match.group("prefixed") or order_match.group("plain")) if order_match else None
     unused = bool(re.search(
         r"\b(?:unused|never\s+used|never\s+worn|unworn|unopened|still\s+sealed|"
         r"tags?\s+(?:are\s+)?(?:still\s+)?on|in\s+the\s+box)\b", lowered))
@@ -52,7 +53,7 @@ def extract(text):
         resolution = "replacement"
     return {
         "identified": bool(order_match or email_match),
-        "order_number": order_match.group(0) if order_match else None,
+        "order_number": order_number,
         "email": email_match.group(0) if email_match else None,
         "worn_or_unused": "unused" if unused else ("used" if re.search(r"\b(?:worn|used)\b", lowered) else None),
         "unused": True if unused else (False if re.search(r"\b(?:worn|used)\b", lowered) else None),
