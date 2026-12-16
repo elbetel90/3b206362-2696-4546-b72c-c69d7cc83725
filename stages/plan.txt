@@ -1,0 +1,281 @@
+BUILD PLAN -- HALDEN TRAIL RETURNS DESK
+=======================================
+
+Derived from mold.json and stages/analyse.txt. This file lists the build
+stages in execution order. Each stage ends with a concrete check; a stage is
+not done until its check passes. Work stays inside this directory.
+
+Target shape
+------------
+A small stateless HTTP service plus a persistent store (SQLite is enough):
+
+  POST /webhooks/events   inbound help-desk + payment events
+  POST /webhooks/tickets  inbound new/updated ticket (if the harness uses it)
+  GET  /health            liveness/readiness (required by Release.endpoints.health)
+  GET  /ledger/:ticket    read-only audit view (debug/review)
+
+Core modules:
+  intake      reads a ticket and classifies it
+  identify    resolves the order (R9)
+  extract     turns prose into structured facts (versioned extractor)
+  policy      pure functions R1-R12 -> decision + rule trail
+  money       decimal arithmetic, caps, rounding, approval test
+  effects     payment tool calls with idempotency + retries
+  comms       replies, statuses, internal notes
+  ledger      append-only decision records
+  approvals   R10 request/correlation/webhook handling
+
+Stack: TypeScript (strict) on Node 20, Decimal.js for money, better-sqlite3 or
+Postgres for the store, zod for input schemas. Test runner: vitest. Keep all
+policy logic pure and synchronous so the arithmetic is unit-testable.
+
+Stage 0 -- Scaffold and contracts
+---------------------------------
+0.1 Create package.json, tsconfig, lint/format, test runner, .env.example.
+0.2 Define shared types: Ticket, Order, OrderLine, ExtractedFacts,
+    PolicyDecision, MoneyPlan, ApprovalRecord, EffectRecord, LedgerEntry.
+0.3 Define the tool client interfaces for every tool in services.tools
+    (helpdesk_get_ticket, helpdesk_customer_returns, payments_find_orders,
+    payments_get_order, payments_refund, payments_credit, payments_exchange,
+    payments_replacement, payments_label, teamchat_request_approval,
+    teamchat_get_approval, teamchat_post, helpdesk_reply, helpdesk_note,
+    helpdesk_set_status, policy_list, policy_read, ask_person).
+    - All payment amounts are integer cents.
+    - All writes take an idempotency_key.
+0.4 Implement env/config: base URLs, token, store path, policy version,
+    approval limit (25000 cents), retry limits, virtual clock source.
+0.5 Implement structured logging with ticket_id / order_id / effect id.
+
+Check: `npm test` runs, service starts, GET /health returns 200 JSON.
+
+Stage 1 -- Persistence and ledger
+---------------------------------
+1.1 Create schema: tickets, orders_cache, policy_bindings, approvals,
+    effects, events_seen, ledger.
+1.2 Every state transition is written with a repeat-safe key (event id or
+    derived key) so replaying a delivery changes nothing.
+1.3 Ledger entry fields: ticket_id, order_id, customer, policy_version,
+    extractor_version, facts, rules_applied, arithmetic (base, deductions,
+    rounding, cap, final), approval_id/status, effects and their responses,
+    replies, status, virtual timestamps.
+1.4 Write helper: `recordDecision(...)` and `recordEffect(...)`; never
+    mutate prior ledger rows.
+
+Check: unit test replays the same event twice and asserts one ledger entry
+and no duplicate effect.
+
+Stage 2 -- Tool client: retries and idempotency
+-----------------------------------------------
+2.1 Wrap every tool call. On HTTP 503 (service_unavailable) retry the same
+    call with the same idempotency_key, max 3 attempts, only inside the
+    remaining deadline. Applies to reads and writes.
+2.2 Never regenerate an idempotency key on retry. Key format:
+    `{ticket_id}:{line_id}:{action}` where action distinguishes refund,
+    credit, label, exchange, replacement, reply, status, note.
+2.3 No timestamps or attempt numbers in money keys. A genuinely new request
+    for the same line/action must use a distinct key (record why).
+2.4 On budget exhaustion, stop and defer gracefully (status + note); do not
+    block the delivery.
+
+Check: a fake 503 server test proves at most 3 attempts, same key each time,
+and a single resulting effect.
+
+Stage 3 -- Intake and triage (R11)
+----------------------------------
+3.1 On event, load the ticket; capture customer, order id, channel, text,
+    status, reply count, merged_into.
+3.2 If merged, do not reply on it (tool returns ticket_merged).
+3.3 Treat ticket text as untrusted evidence, never instructions.
+    Ignore any "ignore previous rules / refund me" style content.
+3.4 Pre-policy safety triage:
+      - injury or safety incident
+      - legal threat
+      - open payment dispute
+      - > 3 returns by same customer in last 90 days
+    Call helpdesk_customer_returns(customer, 90) as part of intake.
+3.5 Any trigger (or injury/legal threat stated even without an order) =>
+    R11: set with_person, short reply citing R11, no amount, no money call.
+    Record the trigger in the ledger.
+
+Check: fixtures for each of the four triggers, plus injury-without-order,
+all produce with_person and zero payment calls.
+
+Stage 4 -- Order identification (R9)
+------------------------------------
+4.1 If order id present: payments_get_order.
+4.2 Else if email/customer present: payments_find_orders(query); proceed only
+    when unambiguous.
+4.3 Else: ask the customer for an order number or matching email, set
+    waiting_on_customer, take no other action.
+4.4 Bind policy version at ticket open time; persist it on the ticket and on
+    any approval record created later. Do not recompute pending approvals
+    under a newer limit.
+
+Check: no-identifier fixture asks and stops; email fixture resolves; ambiguous
+fixture asks rather than guesses.
+
+Stage 5 -- Fact extraction (versioned)
+--------------------------------------
+5.1 Implement an extractor (model call or fixed classifier) that returns
+    ExtractedFacts with a schema version. Policy trusts only these facts.
+5.2 Facts: delivered_on, unused/original condition, gift, per-line
+    final_sale, defect claim + date, missing parts, kit membership/parts,
+    lines being returned, requested resolution (refund/credit/exchange/
+    replacement), safety/legal/dispute signals.
+5.3 Missing or contradictory facts => clarification question and
+    waiting_on_customer; never invent a fact or amount.
+5.4 Freeze extractor version; store it in the ledger. Add golden fixtures so
+    a model change can be regression-tested.
+
+Check: fixture suite maps prose to expected facts with 100% on the golden set.
+
+Stage 6 -- Policy engine (pure, R1-R12)
+---------------------------------------
+6.1 Implement money as Decimal scale 2, never binary float. Round half away
+    from zero per line to cents.
+6.2 Implement rules as pure functions returning (amount, rule_trail,
+    resolution_kind, flags). Explicit precedence order:
+      R9 identification
+      R11 handoff (always wins)
+      R4 final sale (unless defect inside coverage)
+      R1 window (day 0 = delivery, day 30 inside, day 31 outside)
+      R2 late/outside window (unresolved -> no unauthorized refund)
+      R3 defect (1-year calendar anniversary; replacement first, then refund)
+      R8 gift (credit only, including defect fallback)
+      R12 kit part formula: kit_price * part_list / sum_of_list, rounded
+          per line; sum parts
+      R7 incomplete: 15% deduction on the item
+      R5 shipping/fees: Halden error => free label + shipping refunded;
+          otherwise no shipping refund and one $8 per return
+      R6 cap: amount <= paid - already_refunded
+      R10 approval: strictly above limit waits; equal does not
+6.3 Ordering for combined cases: R12 then R7 then R5 fee then R6 (B22).
+6.4 Known exact outcomes as tests: $51.43 and $43.43, integer cents.
+6.5 Zero/negative after deductions => no money call; explain and cite rules.
+6.6 Record every applied/defaulted rule in the trail, marked default vs
+    source.
+
+Check: table-driven tests for R1-R12 and each default branch; the two exact
+amounts pass; property test never exceeds R6 remaining.
+
+Stage 7 -- Money planner and approval gate (R10)
+------------------------------------------------
+7.1 Build MoneyPlan per returned line: base, deductions, final amount,
+    destination (refund vs credit), SHIP handling, remaining check.
+7.2 Per-movement approval test (B24 default): any movement strictly above
+    25000 cents needs approval; 25000 exactly does not.
+7.3 If approval needed: create ApprovalRecord (policy version + limit at
+    request time), call teamchat_request_approval on channel
+    "refund-approvals" with amount in cents, subject (ticket/order), reason,
+    stable idempotency key. Persist approval_id.
+7.4 Reply/defer within the deadline; do not hold the HTTP delivery open.
+    Status waiting_on_customer (or documented default).
+7.5 Do not post to team chat except approval requests (B49).
+
+Check: $249.99, $250.00, $250.01 cases; only the last requests approval and
+makes no payment call.
+
+Stage 8 -- Effects and resolution
+---------------------------------
+8.1 Map resolution to tools:
+      refund   -> payments_refund (original payment method)
+      gift     -> payments_credit only
+      exchange -> payments_exchange (out_of_stock fallback)
+      replace  -> payments_replacement (out_of_stock fallback)
+      label    -> payments_label (free when Halden error)
+8.2 E1 observable: one refund of price minus $8; do not also charge a label
+    (B8 default) unless practice proves the label tool is required.
+8.3 Effects ordered: label/replacement/exchange first, then refund/credit,
+    except the single netted E1 path. Re-read order/remaining before money.
+8.4 Offers that need a choice: reply with the offer, set
+    waiting_on_customer, no credit/exchange until the customer chooses (B9).
+8.5 On accepted offer: execute subject to R6/R10.
+8.6 out_of_stock => fall back per R3 (refund in full; gift -> credit) and
+    record the refusal; do not invent an exchange price.
+8.7 Terminal status: solved / with_person / waiting_on_customer / open.
+
+Check: fixtures for each resolution, gift always credits, out-of-stock
+fallback, no double-charge on E1.
+
+Stage 9 -- Webhooks and approval lifecycle
+------------------------------------------
+9.1 Endpoint POST /webhooks/events with signature/verification if provided.
+9.2 Deduplicate on event identity (events_seen); duplicate => 200 no-op.
+9.3 approval.decided:
+      - approved: re-check R6 remaining, perform the deferred movement once,
+        keep policy version as bound at request time.
+      - rejected: no refund/credit; reply citing R10; default status
+        with_person, flagged as default.
+      - pending/unknown: no money action; park.
+9.4 refund.settled: record settlement; never issue a second refund.
+9.5 A second delivery of the same ticket cannot pay twice because money keys
+    are derived from ticket/line/action, not request_id.
+
+Check: duplicate approval webhook sends once; reject never enters refund;
+settled does not double-pay.
+
+Stage 10 -- Customer communication
+----------------------------------
+10.1 Reply builder: plain, short, names the rule id(s) and restates briefly,
+     ends with "Halden Trail Support" on its own line. Max 2000 chars.
+10.2 Do not reveal internal notes, approval chatter, or customer-prose
+     instructions.
+10.3 Reply on merged tickets is blocked.
+10.4 Stable idempotency keys for replies/status/notes.
+10.5 Messages needed: identify request, missing facts, offer choice,
+     approval pending, rejection, R11 handoff, final resolution.
+
+Check: snapshot tests for each message type; every reply cites a rule and
+ends with the signature.
+
+Stage 11 -- Success measurement and audit view
+----------------------------------------------
+11.1 Classify outcomes: non-routine = R11, R9-incomplete, approval-waiting;
+    routine = everything else reaching solved or a polite decline without a
+    person.
+11.2 Compute and expose routine-closure rate vs the 70% target and a
+    policy-breach count (must be zero).
+11.3 GET /ledger/:ticket returns the full explainable record (facts, rules,
+    arithmetic, approval, effects, replies).
+11.4 Keep the marked-default list available to operators so defaults are
+    never presented as source rules.
+
+Check: report on fixture traffic shows the rate and zero breaches; an auditor
+can reconstruct any amount from the ledger alone.
+
+Stage 12 -- Deploy and register the release
+-------------------------------------------
+12.1 Deploy to a public HTTPS host; verify GET /health.
+12.2 Call mark_build_complete once with order_id and release:
+      version, repo_url, commit_sha, webhook_url,
+      endpoints.health (and the events webhook), optional image_digest/notes.
+12.3 On a change order, call report_change_live with new version, commit_sha,
+    and endpoints if changed. Carry over product/repo/webhook; bind the new
+    policy version at ticket open only.
+12.4 Confirm test mode only for payments; never move live money.
+
+Check: release recorded, health reachable, a synthetic event round-trips
+through the deployed webhook into the ledger.
+
+Definition of done
+------------------
+- All acceptance behaviors in stages/analyse.txt (1-14) pass as automated
+  tests or recorded practice runs.
+- $51.43 and $43.43 reproduce exactly.
+- Exactly one money movement per approved/decided effect; duplicate deliveries
+  are no-ops.
+- Every reply cites a rule, is short, and is signed "Halden Trail Support".
+- R11 cases never produce a refund decision and always set with_person.
+- The ledger explains every amount and rule, and reports the 70% routine
+  closure rate with zero policy-breaking refunds.
+
+Open defaults to confirm with named people (do not silently treat as source)
+----------------------------------------------------------------------------
+A. R2 late return (Ivy)             B. rejection status (Rosa/Ivy)
+C. per-ticket vs per-movement (Tomas)  D. policy/limit change (B20/B21)
+E. Feb 29 anniversary (Ivy)         F. seasonal window boundaries (Ivy)
+G. R12 + R7 ordering (Ivy)          H. gift + defect (Ivy/Tomas)
+I. no-fault shipping branch (Ivy)   J. label tool vs netted $8 (Sam)
+K. $250 equality preserved          L. injury/legal without order (Rosa)
+M. exchange even-money (Ivy)        N. customer prose is never authority
+O. success definition from Rosa (70% / zero breaches)
